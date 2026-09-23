@@ -98,9 +98,13 @@ def main():
     parser.add_argument("--resume", help="Resume an existing run directory. Permissions must be granted again.")
     parser.add_argument("--base-url", default=os.getenv("KINGOGPT_BASE_URL", "http://127.0.0.1:8000/v1"))
     parser.add_argument("--api-key", default=os.getenv("KINGOGPT_SERVER_API_KEY", "local"))
+    parser.add_argument("--model", default=os.getenv("KINGOGPT_MODEL_ID", "kingogpt").strip() or "kingogpt",
+                        help="Gateway model ID (default: KINGOGPT_MODEL_ID or kingogpt).")
     parser.add_argument("--max-turns", type=int, default=40, help="Additional model turns for this invocation.")
     parser.add_argument("--api-retries", type=int, default=3, help="Additional transient-error retries per model turn.")
     args = parser.parse_args()
+    if not args.model.strip():
+        parser.error("--model must not be empty")
     if not args.prompt and not args.resume:
         parser.error("provide a prompt or --resume")
     if args.resume and (args.run_dir or args.prompt):

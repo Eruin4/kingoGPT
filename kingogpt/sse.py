@@ -4,32 +4,55 @@ import json
 from kingogpt.exceptions import AuthenticationError, BackendError
 
 
-def iter_events(lines, *, max_event_chars=2_000_000):
-    """Decode UTF-8 SSE data fields, including multiline data and heartbeats."""
-    fields, size, event_type = [], 0, ""
-    for line in lines:
+class EventDecoder:
+    """Incremental framing shared by synchronous and asynchronous transports."""
+
+    def __init__(self, max_event_chars=2_000_000):
+        self.fields, self.size, self.event_type = [], 0, ""
+        self.max_event_chars = max_event_chars
+
+    def feed(self, line):
         if isinstance(line, bytes):
             line = line.decode("utf-8-sig")
         line = line.removesuffix("\r")
         if not line:
-            if fields:
-                yield event_type, "\n".join(fields)
-            fields, size, event_type = [], 0, ""
-            continue
+            event = (self.event_type, "\n".join(self.fields)) if self.fields else None
+            self.fields, self.size, self.event_type = [], 0, ""
+            return event
         if line.startswith(":"):
-            continue
+            return None
         field, _, value = line.partition(":")
         value = value.removeprefix(" ")
         if field == "event":
-            event_type = value
+            self.event_type = value
         elif field == "data":
-            fields.append(value)
-            size += len(value) + 1
-            if size > max_event_chars:
+            self.fields.append(value)
+            self.size += len(value) + 1
+            if self.size > self.max_event_chars:
                 raise BackendError("Upstream SSE event exceeds the size limit.")
-    if fields:
-        # Some proxies omit the final blank line when closing a completed stream.
-        yield event_type, "\n".join(fields)
+
+
+def iter_events(lines, *, max_event_chars=2_000_000):
+    """Decode UTF-8 SSE data fields, including multiline data and heartbeats."""
+    decoder = EventDecoder(max_event_chars)
+    for line in lines:
+        event = decoder.feed(line)
+        if event is not None:
+            yield event
+    event = decoder.feed("")
+    if event is not None:
+        yield event
+
+
+async def aiter_events(lines, *, max_event_chars=2_000_000):
+    decoder = EventDecoder(max_event_chars)
+    async for line in lines:
+        event = decoder.feed(line)
+        if event is not None:
+            yield event
+    event = decoder.feed("")
+    if event is not None:
+        yield event
 
 
 def document(event):

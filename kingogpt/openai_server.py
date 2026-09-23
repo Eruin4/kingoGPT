@@ -11,15 +11,21 @@ import argparse
 import asyncio
 import hmac
 import json
+import logging
 import os
 import re
 import time
 import threading
 import uuid
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from anyio import CancelScope
+import httpx
+import requests
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -132,7 +138,8 @@ class KingoGPTProvider:
             if on_chunk is not None:
                 on_chunk(chunk)
 
-        for attempt in range(2):
+        refreshed = False
+        for attempt in range(3):
             try:
                 answer, _, _ = api_solver.chat_via_api(
                     token, user, prompt, self.args, instruction=instruction,
@@ -142,9 +149,74 @@ class KingoGPTProvider:
                 return answer
             except Exception as exc:
                 # Retrying after visible text would splice two different answers.
-                if attempt or emitted or not api_solver.should_auto_refresh_token(exc):
+                if emitted or attempt == 2:
                     raise
-                cache, token, _, user = self._credentials(rejected_token=token)
+                if not refreshed and api_solver.should_auto_refresh_token(exc):
+                    cache, token, _, user = self._credentials(rejected_token=token)
+                    refreshed = True
+                    continue
+                delay = _upstream_retry_delay(exc, attempt)
+                if delay is None:
+                    raise
+                time.sleep(delay)
+
+    async def complete_async(self, prompt, instruction=None, on_chunk=None) -> str:
+        from kingogpt.async_transport import chat_via_api
+
+        cache, token, _, user = await asyncio.to_thread(self._credentials)
+        emitted = False
+
+        async def emit(chunk):
+            nonlocal emitted
+            emitted = True
+            if on_chunk is not None:
+                await on_chunk(chunk)
+
+        refreshed = False
+        for attempt in range(3):
+            try:
+                return await chat_via_api(
+                    token, user, prompt, self.args, instruction=instruction,
+                    chat_room_id=self.settings.chat_room_id or cache.get("chat_room_id") or api_solver.DEFAULT_CHAT_ROOM_ID,
+                    on_chunk=emit,
+                )
+            except Exception as exc:
+                if emitted or attempt == 2:
+                    raise
+                if not refreshed and api_solver.should_auto_refresh_token(exc):
+                    cache, token, _, user = await asyncio.to_thread(self._credentials, rejected_token=token)
+                    refreshed = True
+                    continue
+                delay = _upstream_retry_delay(exc, attempt)
+                if delay is None:
+                    raise
+                await asyncio.sleep(delay)
+
+
+def _upstream_retry_delay(exc, attempt):
+    """Bounded retries before any output; never log credentials or request text."""
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if status not in (429, 500, 502, 503, 504) and not isinstance(
+        exc, (httpx.ConnectError, httpx.ConnectTimeout,
+              requests.exceptions.ConnectTimeout),
+    ):
+        return None
+    delay = 2 ** (attempt + 1)
+    if response is not None:
+        try:
+            retry_after = float(response.headers.get("Retry-After", "0"))
+            # Do not retry sooner than requested or hold a slot indefinitely.
+            if retry_after > 30:
+                return None
+            delay = max(delay, retry_after)
+        except (TypeError, ValueError):
+            pass
+    logging.getLogger(__name__).warning(
+        "KingoGPT upstream retry %s/2 before output: %s status=%s delay=%ss",
+        attempt + 1, type(exc).__name__, status, delay,
+    )
+    return delay
 
 
 class OpenAIAPIError(Exception):
@@ -162,6 +234,17 @@ class OpenAIAPIError(Exception):
         self.error_type = error_type
         self.param = param
         self.code = code
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # A disconnect during send() leaves the generator suspended at a
+            # yield. Close it explicitly so its upstream cleanup runs now.
+            with CancelScope(shield=True):
+                await self.body_iterator.aclose()
 
 
 def create_app(
@@ -218,7 +301,7 @@ def create_app(
         body = await _json_body(request)
         prepared = _prepare_chat_request(body, settings)
         if body.get("stream") is True:
-            return StreamingResponse(
+            return _ClosingStreamingResponse(
                 _stream_chat_completion(provider, semaphore, settings, prepared, body),
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -242,7 +325,7 @@ def create_app(
         chat_body = _responses_to_chat_request(body)
         prepared = _prepare_chat_request(chat_body, settings)
         if body.get("stream") is True:
-            return StreamingResponse(
+            return _ClosingStreamingResponse(
                 _stream_response(provider, semaphore, settings, prepared, body),
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -309,24 +392,89 @@ def _validate_model(model: Any, settings: ServerSettings) -> None:
         )
 
 
+def _validate_options(body):
+    for name in (
+        "max_tokens", "max_completion_tokens", "max_output_tokens", "stop",
+        "temperature", "top_p", "frequency_penalty", "presence_penalty",
+        "seed", "logit_bias", "logprobs", "top_logprobs", "reasoning_effort", "reasoning",
+    ):
+        if body.get(name) is not None:
+            raise OpenAIAPIError(f"`{name}` is not supported by this gateway.", param=name)
+    if body.get("n", 1) != 1:
+        raise OpenAIAPIError("Only `n=1` is supported.", param="n")
+    for name in ("stream", "parallel_tool_calls"):
+        if name in body and not isinstance(body[name], bool):
+            raise OpenAIAPIError(f"`{name}` must be a boolean.", param=name)
+    options = body.get("stream_options")
+    if options is not None:
+        if not isinstance(options, dict):
+            raise OpenAIAPIError("`stream_options` must be an object.", param="stream_options")
+        for key, value in options.items():
+            if key != "include_usage" or not isinstance(value, bool):
+                raise OpenAIAPIError("Only boolean `include_usage` is supported.", param=f"stream_options.{key}")
+    response_format = body.get("response_format")
+    if response_format is not None and response_format != {"type": "text"}:
+        raise OpenAIAPIError("Only text output is supported; structured output is unavailable.", param="response_format")
+    text = body.get("text")
+    if text is not None and text not in ({}, {"format": {"type": "text"}}):
+        raise OpenAIAPIError("Only `text.format.type=text` is supported.", param="text")
+    if body.get("background") not in (None, False):
+        raise OpenAIAPIError("Background responses are not supported.", param="background")
+    if body.get("truncation") not in (None, "disabled"):
+        raise OpenAIAPIError("Automatic truncation is not supported.", param="truncation")
+
+
+def _validate_message(message, param):
+    roles = {"system", "developer", "user", "assistant", "tool"}
+    if not isinstance(message, dict):
+        raise OpenAIAPIError("Message must be an object.", param=param)
+    role = message.get("role")
+    if not isinstance(role, str) or role not in roles:
+        raise OpenAIAPIError("Unsupported message role.", param=f"{param}.role")
+    calls = message.get("tool_calls")
+    if calls is not None:
+        if role != "assistant" or not isinstance(calls, list) or not calls:
+            raise OpenAIAPIError("`tool_calls` must be a non-empty assistant call array.", param=f"{param}.tool_calls")
+        for index, call in enumerate(calls):
+            function = call.get("function") if isinstance(call, dict) else None
+            if (not isinstance(call, dict) or call.get("type") != "function"
+                    or not isinstance(call.get("id"), str) or not call["id"]
+                    or not isinstance(function, dict)
+                    or not isinstance(function.get("name"), str) or not function["name"]
+                    or not isinstance(function.get("arguments"), str)):
+                raise OpenAIAPIError("Invalid function call.", param=f"{param}.tool_calls.{index}")
+    if role == "tool" and (not isinstance(message.get("tool_call_id"), str) or not message["tool_call_id"]):
+        raise OpenAIAPIError("Tool results require `tool_call_id`.", param=f"{param}.tool_call_id")
+    content = message.get("content")
+    if isinstance(content, str) or (content is None and role == "assistant" and calls):
+        return
+    if not isinstance(content, list) or not content:
+        raise OpenAIAPIError("Content must be text or a non-empty array of text parts.", param=f"{param}.content")
+    for index, part in enumerate(content):
+        if (not isinstance(part, dict) or part.get("type") not in ("text", "input_text", "output_text")
+                or not isinstance(part.get("text"), str)):
+            raise OpenAIAPIError("Only text content is supported; images and audio cannot be processed.",
+                                 param=f"{param}.content.{index}")
+
+
 def _prepare_chat_request(body: dict[str, Any], settings: ServerSettings) -> dict[str, Any]:
     _validate_model(body.get("model"), settings)
+    _validate_options(body)
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise OpenAIAPIError("`messages` must be a non-empty array.", param="messages")
     for index, message in enumerate(messages):
-        if not isinstance(message, dict) or not isinstance(message.get("role"), str):
-            raise OpenAIAPIError(
-                f"Invalid message at index {index}.",
-                param=f"messages.{index}",
-            )
+        _validate_message(message, f"messages.{index}")
 
     tools = _normalize_tools(body.get("tools"))
     tool_choice = body.get("tool_choice")
     if tool_choice == "none":
         tools = []
     elif isinstance(tool_choice, dict):
-        selected = ((tool_choice.get("function") or {}).get("name"))
+        function = tool_choice.get("function")
+        if tool_choice.get("type") != "function" or not isinstance(function, dict):
+            raise OpenAIAPIError("`tool_choice` must select a function object.", param="tool_choice")
+        selected = function.get("name")
         if not isinstance(selected, str) or selected not in _tool_names(tools):
             raise OpenAIAPIError("`tool_choice` references an unknown function.", param="tool_choice")
         tools = [tool for tool in tools if (tool.get("function") or {}).get("name") == selected]
@@ -345,6 +493,7 @@ def _prepare_chat_request(body: dict[str, Any], settings: ServerSettings) -> dic
 
 
 def _responses_to_chat_request(body: dict[str, Any]) -> dict[str, Any]:
+    _validate_options(body)
     if body.get("previous_response_id") or body.get("conversation"):
         raise OpenAIAPIError(
             "Send the complete input history; server-side conversation storage is not supported.",
@@ -392,10 +541,13 @@ def _responses_to_chat_request(body: dict[str, Any]) -> dict[str, Any]:
                     f"Unsupported input item type `{item_type}`.",
                     param=f"input.{index}.type",
                 )
+            _validate_message(messages[-1], f"input.{index}")
     else:
         raise OpenAIAPIError("`input` must be a string or non-empty array.", param="input")
 
     instructions = body.get("instructions")
+    if instructions is not None and not isinstance(instructions, str):
+        raise OpenAIAPIError("`instructions` must be a string.", param="instructions")
     if isinstance(instructions, str) and instructions:
         messages.insert(0, {"role": "system", "content": instructions})
 
@@ -490,13 +642,70 @@ def _strip_trailing_tool_metadata(text: str) -> str:
     return re.sub(r"\s*<!--\s*tools\s*:(?:(?!-->)[\s\S])*-->\s*$", "", text, flags=re.IGNORECASE)
 
 
+async def _invoke_provider(provider, prompt, instruction, on_chunk=None):
+    if callable(getattr(provider, "complete_async", None)):
+        return await provider.complete_async(prompt, instruction, on_chunk)
+
+    # Preserve synchronous custom providers. Keep their slot until their worker
+    # exits; cancelling to_thread alone does not stop the underlying thread.
+    loop = asyncio.get_running_loop()
+    stopped = threading.Event()
+
+    def emit(chunk):
+        if stopped.is_set():
+            raise InterruptedError("Client disconnected.")
+        future = asyncio.run_coroutine_threadsafe(on_chunk(chunk), loop)
+        while True:
+            try:
+                return future.result(timeout=0.1)
+            except FutureTimeoutError:
+                if stopped.is_set():
+                    future.cancel()
+                    raise InterruptedError("Client disconnected.")
+
+    worker = asyncio.create_task(asyncio.to_thread(
+        provider.complete, prompt, instruction, emit if on_chunk is not None else None,
+    ))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        stopped.set()
+        with suppress(Exception):
+            await worker
+        raise
+
+
+def _start_stream(provider, semaphore, prepared):
+    queue = asyncio.Queue(maxsize=16)
+
+    async def emit(chunk):
+        await queue.put(("chunk", chunk))
+
+    async def run():
+        try:
+            async with semaphore:
+                raw = await _invoke_provider(provider, prepared["prompt"], prepared["instruction"], emit)
+            await queue.put(("done", raw))
+        except Exception as exc:
+            await queue.put(("error", exc))
+
+    return queue, asyncio.create_task(run())
+
+
+async def _stop_stream(task):
+    if task is not None:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
 async def _complete_message(provider, semaphore, settings, prepared):
     """Retry invalid decisions, never synthesize actions from failed prose."""
     prompt = prepared["prompt"]
     attempts = settings.tool_attempts if prepared["tools"] else 1
     for attempt in range(attempts):
         async with semaphore:
-            raw = await asyncio.to_thread(provider.complete, prompt, prepared["instruction"], None)
+            raw = await _invoke_provider(provider, prompt, prepared["instruction"])
         try:
             message = _message_from_raw(raw, prepared["tools"])
             _enforce_tool_choice(message, prepared["tool_choice"])
@@ -504,6 +713,10 @@ async def _complete_message(provider, semaphore, settings, prepared):
                 raise ToolProtocolError("Choose exactly one operation this turn.")
             return raw, message
         except (ToolProtocolError, OpenAIAPIError) as exc:
+            logging.getLogger(__name__).warning(
+                'KingoGPT decision rejected attempt=%s/%s response_chars=%s reason=%s',
+                attempt + 1, attempts, len(raw), exc,
+            )
             if attempt + 1 == attempts:
                 raise OpenAIAPIError(
                     f"The upstream model did not return a valid decision after {attempts} attempts: {exc}",
@@ -614,6 +827,7 @@ async def _stream_chat_completion(
 
     yield event({"role": "assistant", "content": ""})
     tools = prepared["tools"]
+    task = None
 
     try:
         if tools:
@@ -637,27 +851,8 @@ async def _stream_chat_completion(
                 yield event({"content": message.get("content") or ""})
                 yield event({}, "stop")
         else:
-            loop = asyncio.get_running_loop()
-            queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+            queue, task = _start_stream(provider, semaphore, prepared)
             cleaner = _StreamingTextCleaner()
-
-            def on_chunk(chunk: str) -> None:
-                loop.call_soon_threadsafe(queue.put_nowait, ("chunk", chunk))
-
-            async def run_provider() -> None:
-                try:
-                    async with semaphore:
-                        raw_text = await asyncio.to_thread(
-                            provider.complete,
-                            prepared["prompt"],
-                            prepared["instruction"],
-                            on_chunk,
-                        )
-                    await queue.put(("done", raw_text))
-                except Exception as exc:  # streamed failures must be encoded in-band
-                    await queue.put(("error", exc))
-
-            task = asyncio.create_task(run_provider())
             raw = ""
             while True:
                 kind, value = await queue.get()
@@ -699,6 +894,8 @@ async def _stream_chat_completion(
             code="upstream_error",
         )
         yield f"data: {json.dumps(_error_payload(error), ensure_ascii=False)}\n\n"
+    finally:
+        await _stop_stream(task)
     yield "data: [DONE]\n\n"
 
 
@@ -804,6 +1001,7 @@ async def _stream_response(
     yield sse("response.created", {"response": initial})
     tools = prepared["tools"]
     raw = ""
+    task = None
 
     try:
         if tools:
@@ -864,27 +1062,8 @@ async def _stream_response(
                 "response.content_part.added",
                 {"item_id": item_id, "output_index": 0, "content_index": 0, "part": part},
             )
-            loop = asyncio.get_running_loop()
-            queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+            queue, task = _start_stream(provider, semaphore, prepared)
             cleaner = _StreamingTextCleaner()
-
-            def on_chunk(chunk: str) -> None:
-                loop.call_soon_threadsafe(queue.put_nowait, ("chunk", chunk))
-
-            async def run_provider() -> None:
-                try:
-                    async with semaphore:
-                        answer = await asyncio.to_thread(
-                            provider.complete,
-                            prepared["prompt"],
-                            prepared["instruction"],
-                            on_chunk,
-                        )
-                    await queue.put(("done", answer))
-                except Exception as exc:
-                    await queue.put(("error", exc))
-
-            task = asyncio.create_task(run_provider())
             while True:
                 kind, value = await queue.get()
                 if kind == "chunk":
@@ -973,6 +1152,8 @@ async def _stream_response(
             "type": "server_error",
         }
         yield sse("error", {"error": error})
+    finally:
+        await _stop_stream(task)
 
 
 def _usage(prompt: str, completion: str) -> dict[str, int]:

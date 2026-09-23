@@ -51,3 +51,7 @@ docs/*daily-plan*
 /scripts/icampus_schedule.py
 /scripts/kingogpt_service_probe.py
 /scripts/runtime_improvements_probe.py
+
+# Personal academic planning (distributed through the Hermes integration)
+/kingogpt/schedule.py
+/kingogpt/timetable.json

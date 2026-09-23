@@ -529,13 +529,13 @@ async def run_cli(args):
                 import httpx as sdk_httpx
             settings = ServerSettings.from_env()
             defaults = {"token_cache": "KINGOGPT_TOKEN_CACHE", "token_config": "KINGOGPT_TOKEN_CONFIG", "profile_dir": "KINGOGPT_PROFILE_DIR"}
-            settings = replace(settings, api_key=None, **{key: root / getattr(settings, key)
+            settings = replace(settings, api_key=None, model_id=args.model, **{key: root / getattr(settings, key)
                                for key, env in defaults.items() if env not in os.environ})
             options.update(base_url="http://kingogpt-local/v1", api_key="local",
                            http_client=sdk_httpx.AsyncClient(transport=sdk_httpx.ASGITransport(app=create_app(settings=settings))))
         async with AsyncOpenAI(**options) as client:
             async def complete(messages, tools):
-                response = await client.chat.completions.create(model="kingogpt", messages=messages,
+                response = await client.chat.completions.create(model=args.model, messages=messages,
                                                                tools=tools, parallel_tool_calls=False)
                 msg = response.choices[0].message
                 result = {"role": "assistant", "content": msg.content}

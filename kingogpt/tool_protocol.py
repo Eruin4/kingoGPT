@@ -60,6 +60,10 @@ def decision_prompt(messages: list[dict], tools: list[dict], tool_choice: Any) -
         "Task: " + (goals[-1] if goals else "Continue the task from the conversation below.") + "\n"
         "Application instructions: " + "\n".join(instructions) + "\n"
         "Operations supported by the application:\n" + "\n".join(entries) + "\n"
+        "These operations are connected to the calling application, which executes your decision. "
+        "Their availability does not depend on this model's built-in tools or sandbox. "
+        "Do not claim a listed operation is unavailable merely because you cannot execute it yourself. "
+        "Use actual operation results to establish success, failure, permissions, and environment facts.\n"
         "Results so far: " + (json.dumps(history, ensure_ascii=False) if history else "none.") + "\n"
         'Write a decision document: {"tools":[],"operation":"op_1","parameters":{...}} '
         'using the selected operation ID and its parameters, or {"tools":[],"operation":"finish","answer":"..."} '
@@ -94,6 +98,13 @@ def _reject_non_json_number(value):
 
 
 def _decode_document(raw: str) -> dict:
+    # KingoGPT sometimes prepends an empty built-in Python output block to
+    # the application's JSON decision. It contains no executable content or
+    # competing decision; non-empty code/prose must still fail closed.
+    raw = re.sub(
+        r'\A(?:```[A-Za-z0-9_+-]*[ \t]*\r?\n[ \t\r\n]*```[ \t]*(?:\r?\n|$)[ \t\r\n]*)+',
+        '', raw,
+    )
     # Parse the outer document first: literal tags in file content are data.
     try:
         obj = json.loads(raw, parse_constant=_reject_non_json_number)
@@ -107,6 +118,8 @@ def _decode_document(raw: str) -> dict:
             obj = json.loads(sections[0], parse_constant=_reject_non_json_number)
         except ValueError as exc:
             raise ToolProtocolError("Expected a valid JSON decision document.") from exc
+    if isinstance(obj, str) and obj.lower().startswith(('failed to execute', 'failed to parse stringified json')):
+        raise ToolProtocolError('Upstream workflow failed before producing a decision.')
     if not isinstance(obj, dict):
         raise ToolProtocolError("Expected a JSON decision document.")
     return obj

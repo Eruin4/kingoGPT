@@ -7,7 +7,6 @@ KingoGPT provides a Python client and automation tools for the KingoGPT web serv
 - KingoGPT API client and token refresh through Playwright
 - OpenAI-compatible Chat Completions and Responses endpoints, including streaming and function-call conversion
 - Workspace agent with bounded file access, backups, resumable runs, command approval, and optional verification commands
-- Optional iCampus data collection helpers
 
 ## Install
 
@@ -58,6 +57,18 @@ kingogpt-openai-server
 
 The server provides `/health`, `/v1/models`, `/v1/chat/completions`, and `/v1/responses`. It supports streaming and validates supported function-call payloads. It does not execute functions supplied by API clients.
 
+The gateway accepts text and function calls. Images, audio, structured output
+(`response_format` JSON modes / `text.format` JSON modes), token limits, stop
+sequences, sampling controls, and reasoning controls are not supported and return
+HTTP 400 with the offending parameter. Omit these options in client settings.
+Text format, `n=1`, and streaming usage estimates are supported. Responses are
+stateless: send the full conversation on each request.
+
+Disconnecting a stream cancels the gateway's upstream HTTP stream and releases
+its concurrency slot. Buffered output is bounded for slow clients. This closes
+the HTTP connection; the upstream service controls whether remote generation
+itself stops. An already-running credential refresh may finish in the background.
+
 A Docker Compose example is included. Copy `deploy/openai-server.env.example` to a private local environment file before starting the service:
 
 ```bash
@@ -78,6 +89,10 @@ kingogpt-agent --local --workspace /path/to/project --allow-write \
 
 Command execution runs with the host user's permissions; it is not an operating-system sandbox. `ask` requests approval for commands, while `deny` is the default. For long tasks, the agent saves a checkpoint that can be resumed with `--resume`.
 
+The agent uses `KINGOGPT_MODEL_ID` (default `kingogpt`). Override it with
+`--model your-model-id`; in `--local` mode this also sets the embedded gateway's
+model ID. When connecting to a separate server, use that server's configured ID.
+
 ## Tests
 
 ```bash
@@ -85,3 +100,9 @@ python -m unittest discover -s tests -v
 ```
 
 Unit tests use temporary workspaces and mocked upstream responses. The scripts under `scripts/` are optional smoke probes; they make live requests when run and may consume account or API quota.
+
+## iCampus automation
+
+iCampus collection, daily briefings and schedule management now live in
+[Hermingo’s Hermes integration](https://github.com/Eruin4/hermingo/tree/main/integrations/hermes-agent). Hermes runs
+the integration and stores its state; KingoGPT supplies the model API.

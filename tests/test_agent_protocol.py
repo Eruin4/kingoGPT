@@ -32,6 +32,30 @@ class SequenceProvider:
 
 
 class DecisionTests(unittest.TestCase):
+    def test_native_workflow_error_is_not_misattributed_to_a_client_tool(self):
+        for message in ('failed to execute @list_sort private-value',
+                        'failed to parse stringified json because Unexpected token < private-value'):
+            with self.subTest(message=message), self.assertRaises(ToolProtocolError) as caught:
+                parse_decision(json.dumps(message), [TOOL])
+            self.assertIn('Upstream workflow failed', str(caught.exception))
+            self.assertNotIn('private-value', str(caught.exception))
+
+    def test_empty_upstream_code_block_before_decision_is_ignored(self):
+        decision = json.dumps({'operation': 'op_1', 'parameters': {'record': {'id': 19}}})
+        for prefix in ('```python\n```\n\n', '```\r\n \r\n```\r\n', '```python\n```\n```text\n```\n'):
+            with self.subTest(prefix=prefix):
+                call = parse_decision(prefix + decision, [TOOL])['tool_calls'][0]
+                self.assertEqual(call['function']['name'], 'lookup')
+                self.assertEqual(json.loads(call['function']['arguments']), {'record': {'id': 19}})
+
+    def test_empty_block_does_not_allow_prose_nonempty_code_or_multiple_decisions(self):
+        decision = '{"operation":"op_1","parameters":{"record":{"id":19}}}'
+        for raw in ('```python\nprint(1)\n```\n' + decision,
+                    'Example:\n```python\n```\n' + decision,
+                    '```python\n```\n' + decision + '\n' + decision):
+            with self.subTest(raw=raw), self.assertRaises(ToolProtocolError):
+                parse_decision(raw, [TOOL])
+
     def test_tagged_decision_preserves_arguments_and_maps_name(self):
         raw = '다음 작업입니다.\n<decision>{"operation":"op_1","parameters":{"record":{"id":19}}}</decision>'
         call = parse_decision(raw, [TOOL])["tool_calls"][0]
