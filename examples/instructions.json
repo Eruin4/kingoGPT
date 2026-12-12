@@ -1,0 +1,5 @@
+{
+  "task": "In the latest user message, take the three words after WORDS: on that line. Reverse their order and join them with the separator.",
+  "separator": "~",
+  "output": "Return only the joined words."
+}
