@@ -1,0 +1,9 @@
+{
+  "literal_files": [
+    {"path": "slop_words_2025-04-07.json", "kind": "word"},
+    {"path": "slop_phrases_2025-04-07.json", "kind": "phrase"},
+    {"path": "slop_phrase_prob_adjustments.json", "kind": "auto"}
+  ],
+  "regex_file": "slop_regexes.txt",
+  "weights": {"word": 1.0, "phrase": 3.0, "regex": 3.0}
+}

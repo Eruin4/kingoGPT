@@ -1,0 +1,10 @@
+Vendored from sam-paech/antislop-sampler
+https://github.com/sam-paech/antislop-sampler
+Commit: 0ae330e98fbe6f09351f2d1063a51956378a44b2
+Retrieved: 2026-10-15
+License: Apache-2.0 (see LICENSE).
+The four slop data files are unmodified upstream copies. Upstream has no NOTICE.
+config.json is KingoGPT's detector configuration. Upstream frequency counts and
+sampler probability multipliers are retained as provenance, not detector weights.
+This detector and its category-weighted index are not the upstream sampler or
+an implementation of the paper's calibrated metric.
