@@ -1,0 +1,4 @@
+# Copyright 2026 Example authors
+# SPDX-License-Identifier: MIT
+# THE SOFTWARE IS PROVIDED WITHOUT WARRANTY OF ANY KIND.
+count = 2

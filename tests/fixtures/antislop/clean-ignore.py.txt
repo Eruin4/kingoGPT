@@ -1,0 +1,3 @@
+def hook():  # antislop: ignore[stub-body] optional extension hook
+    pass
+api_key = "fake-fixture-credential-only"  # antislop: ignore test fixture

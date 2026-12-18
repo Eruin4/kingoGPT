@@ -1,0 +1,4 @@
+# Bound the buffer because upstream events can be unbounded.
+count = 2
+def calculate(value):
+    return value + count

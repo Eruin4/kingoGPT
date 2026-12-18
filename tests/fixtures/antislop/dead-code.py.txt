@@ -1,0 +1,3 @@
+def calculate():
+    return 1
+    print("unreachable")

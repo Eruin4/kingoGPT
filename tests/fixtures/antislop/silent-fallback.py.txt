@@ -1,0 +1,4 @@
+try:
+    count = operation()
+except ValueError:
+    count = 0

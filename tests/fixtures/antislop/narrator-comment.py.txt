@@ -1,0 +1,2 @@
+# This function handles counting
+count = 2
